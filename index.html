@@ -164,6 +164,56 @@
         h2, h3 {
             font-size: 20px;
         }
+        .actions {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            justify-content: center;
+            margin-top: 20px;
+            width: 100%;
+            max-width: 800px;
+        }
+        .actions button {
+            margin-top: 0;
+            min-height: 48px;
+        }
+        .share-button {
+            background-color: #2e7d32;
+        }
+        .share-button:hover {
+            background-color: #256528;
+        }
+        .clear-button {
+            background-color: #e15759;
+        }
+        .clear-button:hover {
+            background-color: #c13739;
+        }
+        .save-hint {
+            color: #555;
+            font-size: 14px;
+            margin: 10px 0 0;
+            text-align: center;
+        }
+        #share-status {
+            color: #2e7d32;
+            font-size: 16px;
+            min-height: 24px;
+            margin-top: 10px;
+            text-align: center;
+        }
+        #share-link-input {
+            display: none;
+            width: 100%;
+            max-width: 800px;
+            margin-top: 10px;
+            box-sizing: border-box;
+        }
+        .draw-time {
+            color: #555;
+            font-size: 16px;
+            margin: 0 0 10px;
+        }
         @media (max-width: 768px) {
             .container {
                 flex-direction: column;
@@ -185,6 +235,13 @@
             }
             .binding-tag {
                 font-size: 18px;
+            }
+            .actions {
+                width: 90%;
+            }
+            .actions button {
+                flex: 1 1 40%;
+                padding: 14px 10px;
             }
         }
     </style>
@@ -291,10 +348,249 @@
     </div>
 
     <button onclick="startLottery()">開始抽籤分組</button>
+    <div class="actions">
+        <button class="share-button" onclick="copyShareLink()">🔗 複製結果連結</button>
+        <button class="clear-button" onclick="clearSaved()">🗑️ 清除存檔</button>
+    </div>
+    <p class="save-hint">名單、綁定與抽籤結果會自動存在這台裝置的瀏覽器；抽籤後網址會帶上結果，複製連結即可分享給團員。</p>
+    <div id="share-status" aria-live="polite"></div>
+    <input type="text" id="share-link-input" readonly aria-label="分享連結">
     <div id="result"></div>
 
     <script>
+        const STORAGE_KEY = 'bwcl-volleyball-draw-v1';
+        const DEFAULT_FEMALE = ['依芸', '小育', '阿禪', '廖禎', '小霏', '柔涵', '瑞芝', '婕妤', '蛋餅', '佩芹'];
+        const DEFAULT_MALE = ['品客', 'J翰', '節哥', '熊', '蚊子', '子森', '大鵰', '大腸'];
+        const GROUP_ORDER = ['A', 'B', 'C', 'D', 'E', 'F'];
+
         let lockedGroups = [];
+        let lastResult = null;   // { A: [...], B: [...], ... } 或 null
+        let lastDrawTime = null; // ISO 字串或 null
+        let suppressSave = false;
+
+        function escapeHtml(text) {
+            return String(text)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function collectState() {
+            return {
+                v: 1,
+                female: Array.from(document.querySelectorAll('.female')).map(i => i.value),
+                male: Array.from(document.querySelectorAll('.male')).map(i => i.value),
+                lockedGroups: lockedGroups.map(b => ({ members: [...b.members], group: b.group })),
+                result: lastResult,
+                drawTime: lastDrawTime
+            };
+        }
+
+        function encodeState(state) {
+            const bytes = new TextEncoder().encode(JSON.stringify(state));
+            let binary = '';
+            bytes.forEach(b => { binary += String.fromCharCode(b); });
+            return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        }
+
+        function decodeState(encoded) {
+            const base64 = encoded.replace(/-/g, '+').replace(/_/g, '/');
+            const padded = base64 + '='.repeat((4 - base64.length % 4) % 4);
+            const binary = atob(padded);
+            const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
+            return JSON.parse(new TextDecoder().decode(bytes));
+        }
+
+        function sanitizeState(raw) {
+            if (!raw || typeof raw !== 'object') return null;
+            const nameList = value => Array.isArray(value)
+                ? value.filter(n => typeof n === 'string').slice(0, 100)
+                : null;
+            const female = nameList(raw.female);
+            const male = nameList(raw.male);
+            if (!female || !male) return null;
+
+            const bindings = Array.isArray(raw.lockedGroups)
+                ? raw.lockedGroups
+                    .filter(b => b && Array.isArray(b.members) && GROUP_ORDER.includes(b.group))
+                    .map(b => ({
+                        members: b.members.filter(n => typeof n === 'string').slice(0, 100),
+                        group: b.group
+                    }))
+                    .filter(b => b.members.length > 0)
+                : [];
+
+            let result = null;
+            if (raw.result && typeof raw.result === 'object') {
+                result = {};
+                for (const group of GROUP_ORDER) {
+                    result[group] = nameList(raw.result[group]) || [];
+                }
+                if (!GROUP_ORDER.some(group => result[group].length > 0)) result = null;
+            }
+
+            const drawTime = (typeof raw.drawTime === 'string' && !isNaN(Date.parse(raw.drawTime)))
+                ? raw.drawTime
+                : null;
+
+            return { v: 1, female, male, lockedGroups: bindings, result, drawTime };
+        }
+
+        function buildShareUrl(state) {
+            const base = window.location.href.split('#')[0].split('?')[0];
+            return base + '?d=' + encodeState(state);
+        }
+
+        // 存到 localStorage；updateUrl 為 true 時同時把狀態寫進網址列（不重新整理頁面）
+        function saveState(updateUrl) {
+            if (suppressSave) return;
+            const state = collectState();
+            try {
+                localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+            } catch (e) {
+                // localStorage 不可用（例如無痕模式）時不擋抽籤
+            }
+            if (updateUrl) {
+                try {
+                    history.replaceState(null, '', buildShareUrl(state));
+                } catch (e) {
+                    // file:// 等環境可能不允許改網址，忽略即可
+                }
+            }
+        }
+
+        function setNames(gender, names) {
+            const container = document.getElementById(`${gender}-container`);
+            container.innerHTML = '';
+            const list = names.length > 0 ? names : [''];
+            list.forEach(name => {
+                const div = document.createElement('div');
+                div.className = 'input-with-buttons';
+                const input = document.createElement('input');
+                input.type = 'text';
+                input.className = gender;
+                input.value = name;
+                input.oninput = updatePersonSelect;
+                div.appendChild(input);
+                container.appendChild(div);
+            });
+        }
+
+        function formatDrawTime(iso) {
+            const d = new Date(iso);
+            const pad = n => String(n).padStart(2, '0');
+            return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+        }
+
+        function renderResult(groups, drawTime) {
+            let resultHTML = '<h3>抽籤結果：</h3>';
+            if (drawTime) {
+                resultHTML += `<p class="draw-time">抽籤時間：${escapeHtml(formatDrawTime(drawTime))}</p>`;
+            }
+            resultHTML += '<div class="groups-container">';
+            for (const groupName of GROUP_ORDER) {
+                const members = groups[groupName] || [];
+                resultHTML += `
+                    <div class="group">
+                        <h4>第${groupName}組</h4>
+                        <p>${members.map(escapeHtml).join('<br>')}</p>
+                    </div>`;
+            }
+            resultHTML += '</div>';
+            document.getElementById('result').innerHTML = resultHTML;
+        }
+
+        function restoreState(state) {
+            suppressSave = true;
+            setNames('female', state.female);
+            setNames('male', state.male);
+            lockedGroups = state.lockedGroups.map(b => ({ members: [...b.members], group: b.group }));
+            lastResult = state.result;
+            lastDrawTime = state.drawTime;
+            updatePersonSelect();
+            renderBindings();
+            if (lastResult) {
+                renderResult(lastResult, lastDrawTime);
+            } else {
+                document.getElementById('result').innerHTML = '';
+            }
+            suppressSave = false;
+        }
+
+        function clearSaved() {
+            if (!confirm('確定要清除存檔嗎？名單會還原成預填名單，綁定與抽籤結果也會清除。')) {
+                return;
+            }
+            try {
+                localStorage.removeItem(STORAGE_KEY);
+            } catch (e) { /* 忽略 */ }
+            try {
+                history.replaceState(null, '', window.location.href.split('#')[0].split('?')[0]);
+            } catch (e) { /* 忽略 */ }
+            restoreState({
+                female: [...DEFAULT_FEMALE],
+                male: [...DEFAULT_MALE],
+                lockedGroups: [],
+                result: null,
+                drawTime: null
+            });
+            document.getElementById('share-status').textContent = '存檔已清除，已還原預填名單。';
+            document.getElementById('share-link-input').style.display = 'none';
+        }
+
+        async function copyShareLink() {
+            const state = collectState();
+            saveState(true);
+            const url = buildShareUrl(state);
+            const status = document.getElementById('share-status');
+            const fallbackInput = document.getElementById('share-link-input');
+            try {
+                await navigator.clipboard.writeText(url);
+                status.textContent = '✅ 連結已複製，貼給團員就能看到同一組結果。';
+                fallbackInput.style.display = 'none';
+            } catch (e) {
+                // 剪貼簿不可用時顯示連結讓使用者手動複製
+                fallbackInput.value = url;
+                fallbackInput.style.display = 'block';
+                fallbackInput.focus();
+                fallbackInput.select();
+                status.textContent = '請長按或全選下方連結手動複製：';
+            }
+        }
+
+        function initPage() {
+            // 1) 網址有分享參數時優先還原（團員點連結看結果），並存入 localStorage
+            const param = new URLSearchParams(window.location.search).get('d');
+            if (param) {
+                try {
+                    const state = sanitizeState(decodeState(param));
+                    if (state) {
+                        restoreState(state);
+                        saveState(false);
+                        return;
+                    }
+                } catch (e) {
+                    // 參數損壞就往下走 localStorage / 預填名單
+                }
+            }
+            // 2) 其次還原 localStorage 存檔
+            try {
+                const saved = localStorage.getItem(STORAGE_KEY);
+                if (saved) {
+                    const state = sanitizeState(JSON.parse(saved));
+                    if (state) {
+                        restoreState(state);
+                        return;
+                    }
+                }
+            } catch (e) { /* 忽略，改用預填名單 */ }
+            // 3) 都沒有就用頁面預填名單（此時不寫存檔，使用者有變更才開始存）
+            suppressSave = true;
+            updatePersonSelect();
+            suppressSave = false;
+        }
 
         function shuffle(array) {
             for (let i = array.length - 1; i > 0; i--) {
@@ -361,6 +657,9 @@
             if (bindingsChanged) {
                 renderBindings();
             }
+
+            // 名單或綁定有任何變更都即時自動儲存
+            saveState(false);
         }
 
         function addBinding() {
@@ -373,6 +672,7 @@
             }
             lockedGroups.push({ members: selected, group });
             renderBindings();
+            saveState(false);
         }
 
         function renderBindings() {
@@ -381,7 +681,7 @@
             lockedGroups.forEach((binding, idx) => {
                 const tag = document.createElement('div');
                 tag.className = 'binding-tag';
-                tag.innerHTML = `[${binding.members.join(', ')}] → ${binding.group} 組 <button onclick="removeBinding(${idx})">❌</button>`;
+                tag.innerHTML = `[${binding.members.map(escapeHtml).join(', ')}] → ${escapeHtml(binding.group)} 組 <button onclick="removeBinding(${idx})">❌</button>`;
                 container.appendChild(tag);
             });
         }
@@ -389,6 +689,7 @@
         function removeBinding(index) {
             lockedGroups.splice(index, 1);
             renderBindings();
+            saveState(false);
         }
 
         function startLottery() {
@@ -510,20 +811,15 @@
                 }
             });
 
-            // Display results
-            let resultHTML = '<h3>抽籤結果：</h3><div class="groups-container">';
-            for (const [groupName, members] of Object.entries(groups)) {
-                resultHTML += `
-                    <div class="group">
-                        <h4>第${groupName}組</h4>
-                        <p>${members.join('<br>')}</p>
-                    </div>`;
-            }
-            resultHTML += '</div>';
-            document.getElementById('result').innerHTML = resultHTML;
+            // Display results，並儲存結果與抽籤時間、把狀態寫進網址列方便分享
+            lastResult = groups;
+            lastDrawTime = new Date().toISOString();
+            renderResult(lastResult, lastDrawTime);
+            saveState(true);
+            document.getElementById('share-status').textContent = '結果已自動儲存，網址已更新，可按「複製結果連結」分享。';
         }
 
-        window.onload = updatePersonSelect;
+        window.onload = initPage;
     </script>
 </body>
 </html>
